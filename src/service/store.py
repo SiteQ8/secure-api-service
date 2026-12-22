@@ -7,8 +7,9 @@ import hashlib
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterator, List, Optional, Tuple
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -67,6 +68,19 @@ class Store:
         with self.lock:
             return self.db.execute(sql, values).rowcount
 
+    @contextmanager
+    def _together(self) -> Iterator[None]:
+        """Several steps as one. The lock keeps out the other threads, and the transaction the
+        other processes that have the same file open."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+
     # ---- users
 
     def add_user(self, name: str, password: str, role: str, now: float) -> User:
@@ -84,16 +98,16 @@ class Store:
     # ---- sessions
 
     def open_session(self, user: str, seconds: int, now: float) -> Tuple[str, str]:
-        with self.lock:
+        with self._together():
             session = _new_id()
             self._change("DELETE FROM refresh_tokens WHERE ends <= ?", int(now))
             self._change("DELETE FROM sessions WHERE id NOT IN (SELECT session FROM refresh_tokens)")
             self._change("INSERT INTO sessions VALUES (?, ?, ?)", session, user, int(now))
-            return session, self._add_token(session, seconds, now)
+            return session, self._add_token(session, int(now) + seconds)
 
-    def _add_token(self, session: str, seconds: int, now: float) -> str:
+    def _add_token(self, session: str, ends: int) -> str:
         token = secrets.token_urlsafe(32)
-        self._change("INSERT INTO refresh_tokens VALUES (?, ?, ?, 0)", _hash(token), session, int(now) + seconds)
+        self._change("INSERT INTO refresh_tokens VALUES (?, ?, ?, 0)", _hash(token), session, ends)
         return token
 
     def user_of_session(self, session: str, user: str) -> Optional[User]:
@@ -105,23 +119,25 @@ class Store:
         )
         return User(*rows[0]) if rows else None
 
-    def renew(self, token: str, seconds: int, now: float) -> Tuple[str, str, str]:
-        """Trade a refresh token for the next one. Gives "ok" with the session and the new
-        token, "reused" with the session that was closed for it, or "unknown"."""
-        with self.lock:
-            rows = self._rows("SELECT session, ends, used FROM refresh_tokens WHERE hash = ?", _hash(token))
-            if not rows or rows[0][1] <= now:
-                return "unknown", "", ""
-            session, _, used = rows[0]
+    def renew(self, token: str, seconds: int, longest: int, now: float) -> Tuple[str, str, str, str]:
+        """Trade a refresh token for the next one, which ends with the session at the latest. Gives
+        "ok" with the user, the session and the new token, "reused" with the session that was
+        closed for it, or "unknown"."""
+        with self._together():
+            rows = self._rows(
+                "SELECT s.user, s.id, s.created, t.ends, t.used FROM refresh_tokens t"
+                " JOIN sessions s ON s.id = t.session WHERE t.hash = ?",
+                _hash(token),
+            )
+            if not rows or rows[0][3] <= now:
+                return "unknown", "", "", ""
+            user, session, created, _, used = rows[0]
             if used:
                 # Somebody has a copy. It is not known who came first, so both have to sign in again.
                 self.close_session(session)
-                return "reused", session, ""
+                return "reused", user, session, ""
             self._change("UPDATE refresh_tokens SET used = 1 WHERE hash = ?", _hash(token))
-            return "ok", session, self._add_token(session, seconds, now)
-
-    def owner_of_session(self, session: str) -> str:
-        return str(self._rows("SELECT user FROM sessions WHERE id = ?", session)[0][0])
+            return "ok", user, session, self._add_token(session, min(int(now) + seconds, created + longest))
 
     def close_session(self, session: str) -> None:
         self._change("DELETE FROM sessions WHERE id = ?", session)
@@ -129,7 +145,7 @@ class Store:
     # ---- resources, always together with their owner
 
     def add_resource(self, owner: str, name: str, description: str, most: int, now: float) -> Optional[Resource]:
-        with self.lock:
+        with self._together():
             if self._rows("SELECT count(*) FROM resources WHERE owner = ?", owner)[0][0] >= most:
                 return None
             made = Resource(_new_id(), name, description, int(now))

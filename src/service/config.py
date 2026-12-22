@@ -33,7 +33,7 @@ class Settings:
 
 def _number(env: Mapping[str, str], name: str, default: int, low: int, high: int) -> int:
     text = env.get(name, "") or str(default)
-    if not text.isdigit() or not low <= int(text) <= high:
+    if not text.isdecimal() or not low <= int(text) <= high:
         raise WrongSetting(f"{name} is {text!r} and has to be a number from {low} to {high}")
     return int(text)
 
@@ -67,7 +67,7 @@ def load(env: Mapping[str, str]) -> Settings:
         # without a key of its own a development server makes one, and its tokens end with it
         secret=secret or secrets.token_bytes(SHORTEST_SECRET),
         access_seconds=_number(env, "ACCESS_TOKEN_MINUTES", 15, 1, 60) * 60,
-        refresh_seconds=_number(env, "REFRESH_TOKEN_DAYS", 7, 1, 90) * 86400,
+        refresh_seconds=_number(env, "REFRESH_TOKEN_DAYS", 7, 1, 30) * 86400,
         requests_per_minute=_number(env, "RATE_LIMIT_PER_MINUTE", 60, 1, 100000),
         origins=origins,
     )

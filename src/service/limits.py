@@ -3,12 +3,25 @@ behind several of them the limit belongs in the gateway, or in a store they shar
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 from collections import deque
 from typing import Callable, Deque, Dict
 
 MOST_KEYS = 10000
+
+
+def caller(address: str) -> str:
+    """Who is counted for an address. With one IPv6 address comes a whole /64 of them, so all of
+    these count as one caller. An IPv4 address written the IPv6 way is still that one address."""
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(parsed, ipaddress.IPv4Address):
+        return address
+    return str(parsed.ipv4_mapped or ipaddress.IPv6Network((int(parsed), 64), strict=False))
 
 
 class Limiter:

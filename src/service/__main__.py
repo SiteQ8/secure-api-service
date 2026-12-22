@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import io
 import os
+import socket
 import sqlite3
 import sys
 import time
@@ -27,10 +29,37 @@ class Server(ThreadingMixIn, simple_server.WSGIServer):
             super().handle_error(request, client_address)
 
 
+class InTime(io.RawIOBase):
+    """What a caller sends, until the time for all of it is over. The timeout of a socket starts
+    again with every byte, so with that alone a byte now and then holds a connection for good."""
+
+    def __init__(self, connection: socket.socket, seconds: float) -> None:
+        self.connection, self.seconds = connection, seconds
+        self.ends = time.monotonic() + seconds
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self.ends - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the request took too long")
+        self.connection.settimeout(left)
+        try:
+            return self.connection.recv_into(buffer)
+        finally:
+            self.connection.settimeout(self.seconds)  # the answer has its own time
+
+
 class Handler(simple_server.WSGIRequestHandler):
-    timeout = 15  # for a caller who opens a connection and sends a byte now and then
+    timeout = 15  # seconds, for all that a caller sends and then for the answer
     error_content_type = "application/json"
     error_message_format = '{"error": "request", "message": "The request cannot be read"}'
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(InTime(self.connection, self.timeout))
 
     def version_string(self) -> str:
         return "service"  # and not the version of Python

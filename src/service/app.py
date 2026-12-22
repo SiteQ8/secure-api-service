@@ -18,14 +18,19 @@ from urllib.parse import parse_qs
 
 from . import __version__, passwords, tokens, validation
 from .config import Settings
-from .limits import Limiter
+from .limits import Limiter, caller
 from .store import Store, User
 from .validation import Text
 
 LONGEST_BODY = 16 * 1024
 MOST_RESOURCES = 1000
+# However often a session is renewed, its user signs in again after this. Without an end, whoever
+# holds a stolen token that its owner has forgotten would keep it for good. Thirty days is the most
+# that NIST SP 800-63B-4 recommends for AAL1, its level for a sign in with one factor.
+LONGEST_SESSION = 30 * 86400
 
 OPEN, USER, ADMIN = "open", "user", "admin"
+BEARER = "Bearer"  # how a token is sent
 ID = "[A-Za-z0-9_-]{22}"
 
 # An answer is data and never a page: nothing in it may be framed, run or guessed at, and
@@ -36,6 +41,7 @@ EVERY_ANSWER = {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",  # says frame-ancestors again, to browsers that do not know it
 }
 
 
@@ -65,7 +71,7 @@ class Request:
     def who(self) -> User:
         """The user, for the routes that have one."""
         if self.user is None:
-            raise Refused(401, "sign_in", "Sign in first", {"WWW-Authenticate": "Bearer"})
+            raise Refused(401, "sign_in", "Sign in first", {"WWW-Authenticate": BEARER})
         return self.user
 
 
@@ -82,14 +88,18 @@ class Route:
     body: Optional[Mapping[str, Text]] = None
 
     def match(self, path: str) -> Optional["re.Match[str]"]:
-        return re.fullmatch(self.path.replace("{id}", f"({ID})"), path)
+        return re.fullmatch(re.escape(self.path).replace(re.escape("{id}"), f"({ID})"), path)
+
+
+writing = threading.Lock()
 
 
 def to_stderr(event: str, **fields: Any) -> None:
     """One line of JSON for each event. Everything beyond ASCII is escaped, so nobody can write
     a line of their own into the log or hide one."""
     line = {"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "event": event, **fields}
-    print(json.dumps(line), file=sys.stderr, flush=True)
+    with writing:  # print writes the end of the line apart, and another event could come in between
+        print(json.dumps(line), file=sys.stderr, flush=True)
 
 
 class Service:
@@ -167,7 +177,8 @@ class Service:
             self.log("error", request=id, trace=traceback.format_exc())
             status, body = 500, {"error": "internal", "message": "Something went wrong here", "request": id}
 
-        text = b"" if status == 204 else json.dumps(body, ensure_ascii=False).encode()
+        # A message can repeat what the caller sent, and half a character cannot be written in UTF-8.
+        text = b"" if status == 204 else json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
         headers = {
             **EVERY_ANSWER,
             "X-Request-Id": id,
@@ -192,7 +203,7 @@ class Service:
 
     def _answer(self, request: Request, environ: Mapping[str, Any]) -> Answer:
         if request.path != "/health":
-            self._may_ask(self.requests, request.address)
+            self._may_ask(self.requests, caller(request.address))
         here = [(r, m) for r in self.routes for m in [r.match(request.path)] if m]
         if not here:
             raise Refused(404, "not_found", "There is nothing here")
@@ -223,7 +234,7 @@ class Service:
 
     def _user(self, request: Request) -> Tuple[User, str]:
         scheme, _, token = request.authorization.partition(" ")
-        no = Refused(401, "sign_in", "Sign in first", {"WWW-Authenticate": "Bearer"})
+        no = Refused(401, "sign_in", "Sign in first", {"WWW-Authenticate": BEARER})
         if scheme.lower() != "bearer":
             raise no
         try:
@@ -243,7 +254,7 @@ class Service:
         if environ.get("CONTENT_TYPE", "").split(";")[0].strip().lower() != "application/json":
             raise Refused(415, "type", "Send application/json")
         length = environ.get("CONTENT_LENGTH", "")
-        if not length.isdigit():
+        if not length.isdecimal():  # isdigit is true for a raised two as well, and int is not
             raise Refused(411, "length", "Say how long the body is")
         if int(length) > LONGEST_BODY:
             raise Refused(413, "too_large", f"The body can have {LONGEST_BODY} bytes")
@@ -273,38 +284,41 @@ class Service:
         access = tokens.write(user, session, s.secret, s.access_seconds, self.clock())
         return 200, {
             "access_token": access,
-            "token_type": "Bearer",
+            "token_type": BEARER,
             "expires_in": s.access_seconds,
             "refresh_token": refresh,
         }
 
     def login(self, request: Request) -> Answer:
         name = request.body["username"].casefold()
+        here = f"{name} {caller(request.address)}"
         # counted before the password is looked at, or a hundred guesses sent at once all pass
-        self._may_ask(self.guesses_here, f"{name} {request.address}")
+        self._may_ask(self.guesses_here, here)
         self._may_ask(self.guesses_anywhere, name)
         found = self.store.user_by_name(request.body["username"])
         with self.hashing:
             # A name that does not exist costs a hash as well, so the time it takes tells nothing.
             right = passwords.matches(request.body["password"], found[1] if found else self.nobody)
         if not found or not right:
-            self.log("login_failed", request=request.id, name=request.body["username"], address=request.address)
+            # The name stays out of the log: people type their password into the wrong field.
+            self.log("login_failed", request=request.id, user=found[0].id if found else None, address=request.address)
             raise Refused(401, "login", "The name or the password is wrong")
-        self.guesses_here.forget(f"{name} {request.address}")
+        self.guesses_here.forget(here)
         user = found[0]
         session, refresh = self.store.open_session(user.id, self.settings.refresh_seconds, self.clock())
         self.log("login", request=request.id, user=user.id, address=request.address)
         return self._tokens(user.id, session, refresh)
 
     def refresh(self, request: Request) -> Answer:
-        result, session, token = self.store.renew(
-            request.body["refresh_token"], self.settings.refresh_seconds, self.clock()
+        result, user, session, token = self.store.renew(
+            request.body["refresh_token"], self.settings.refresh_seconds, LONGEST_SESSION, self.clock()
         )
         if result == "reused":
-            self.log("refresh_token_reused", request=request.id, session=session, address=request.address)
+            # with its user, because the session is gone and nobody could look it up any more
+            self.log("refresh_token_reused", request=request.id, user=user, address=request.address)
         if result != "ok":
-            raise Refused(401, "sign_in", "Sign in first", {"WWW-Authenticate": "Bearer"})
-        return self._tokens(self.store.owner_of_session(session), session, token)
+            raise Refused(401, "sign_in", "Sign in first", {"WWW-Authenticate": BEARER})
+        return self._tokens(user, session, token)
 
     def logout(self, request: Request) -> Answer:
         self.store.close_session(request.session)

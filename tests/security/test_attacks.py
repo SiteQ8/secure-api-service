@@ -4,15 +4,19 @@ Top 10 of 2023."""
 import base64
 import hashlib
 import hmac
+import io
 import json
 import socket
+import sys
 import threading
+import time
 from wsgiref.simple_server import make_server
 
 import pytest
 
 from src.service import app, passwords
 from src.service.__main__ import Handler, Server
+from src.service.store import Store
 from tests.client import PASSWORD, Lab
 
 
@@ -111,7 +115,39 @@ def test_using_a_stolen_refresh_token(lab):
     assert owner.status == 401  # the token was used, so somebody has a copy
     assert lab.call("GET", "/api/v1/users/me", token=thief.body["access_token"]).status == 401
     assert lab.call("POST", "/api/v1/auth/refresh", {"refresh_token": thief.body["refresh_token"]}).status == 401
-    assert "refresh_token_reused" in [e["event"] for e in lab.log]
+    reused = next(e for e in lab.log if e["event"] == "refresh_token_reused")
+    assert reused["user"] == lab.store.user_by_name("ali")[0].id  # whom to tell
+
+
+def test_using_one_refresh_token_twice_at_the_same_moment(tmp_path):
+    # two processes with one database: the second asks after the first has looked and before it writes
+    first, second = Store(f"{tmp_path}/t.db"), Store(f"{tmp_path}/t.db")
+    _, token = first.open_session(first.add_user("ali", "", "user", 0).id, 900, 0)
+    answers = []
+    thief = threading.Thread(target=lambda: answers.append(second.renew(token, 900, 9000, 1)[0]))
+    write = first._change
+
+    def late(sql, *values):
+        if not thief.ident:
+            thief.start()
+            thief.join(0.3)
+        return write(sql, *values)
+
+    first._change = late
+    answers.append(first.renew(token, 900, 9000, 1)[0])
+    thief.join()
+    assert sorted(answers) == ["ok", "reused"]
+
+
+def test_keeping_a_stolen_session_for_good(lab):
+    token = lab.sign_in("ali").body["refresh_token"]
+    for day in range(6, 60, 6):  # before the seven days of the token are over, again and again
+        lab.now += 6 * 86400
+        answer = lab.call("POST", "/api/v1/auth/refresh", {"refresh_token": token})
+        if answer.status != 200:
+            break
+        token = answer.body["refresh_token"]
+    assert (answer.status, day) == (401, 30)
 
 
 def test_using_a_refresh_token_as_an_access_token(lab):
@@ -142,6 +178,12 @@ def test_asking_without_end():
     assert lab.call("GET", "/api/v1/users/me", HTTP_X_FORWARDED_FOR="203.0.113.9").status == 429
     assert lab.call("GET", "/api/v1/users/me", address="203.0.113.9").status == 401
     assert lab.call("GET", "/health").status == 200
+    # whoever has one IPv6 address has all of its /64, and an IPv4 address in that form is still one
+    answers = [lab.call("GET", "/api/v1/users/me", address=f"2001:db8::{i:x}").status for i in range(12)]
+    assert answers == [401] * 10 + [429] * 2
+    assert lab.call("GET", "/api/v1/users/me", address="2001:db8:0:1::1").status == 401
+    answers = [lab.call("GET", "/api/v1/users/me", address=f"::ffff:198.51.100.{i}").status for i in range(12)]
+    assert answers == [401] * 12
 
 
 def test_bodies_that_are_too_much(lab, monkeypatch):
@@ -150,6 +192,7 @@ def test_bodies_that_are_too_much(lab, monkeypatch):
     assert lab.call("POST", post, {"name": "a", "description": "x" * 20000}, token).status == 413
     assert lab.call("POST", post, {"name": "a"}, token, CONTENT_LENGTH=None).status == 411
     assert lab.call("POST", post, {"name": "a"}, token, CONTENT_LENGTH="-1").status == 411
+    assert lab.call("POST", post, {"name": "a"}, token, CONTENT_LENGTH="\u00b2").status == 411
     assert lab.call("POST", post, token=token, raw=b"[" * 16000).status == 400
     monkeypatch.setattr(app, "MOST_RESOURCES", 2)
     assert [lab.call("POST", post, {"name": "a"}, token).status for _ in range(3)] == [201, 201, 409]
@@ -164,6 +207,29 @@ def test_a_caller_who_never_finishes(lab, monkeypatch, capfd):
             with socket.create_connection(server.server_address, timeout=5) as slow:
                 slow.sendall(sent)
                 assert back in slow.recv(4096)  # and not the five seconds of this test
+        server.shutdown()
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_caller_who_sends_a_byte_now_and_then(lab, monkeypatch, capfd):
+    monkeypatch.setattr(Handler, "timeout", 0.3)
+    head = b"POST /api/v1/auth/login HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n"
+    with make_server("127.0.0.1", 0, lab.service, Server, Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for sent in (head + b"X-Slow: ", head + b"\r\n"):
+            with socket.create_connection(server.server_address, timeout=0.05) as slow:
+                slow.sendall(sent)
+                began = time.monotonic()
+                while time.monotonic() - began < 3:
+                    try:
+                        slow.sendall(b"a")
+                        slow.recv(4096)
+                        break
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                assert time.monotonic() - began < 1.5
         server.shutdown()
     assert "Traceback" not in capfd.readouterr().err
 
@@ -212,6 +278,12 @@ def test_a_fault_inside_stays_inside(lab, monkeypatch):
     assert fault["request"] == answer.body["request"] and "ZeroDivisionError" in fault["trace"]
 
 
+def test_a_message_that_cannot_be_written(lab):
+    answer = lab.call("POST", "/api/v1/auth/login", raw=b'{"\\ud800": "half a character"}')
+    assert answer.status == 400 and answer.headers["Cache-Control"] == "no-store"
+    assert [e["event"] for e in lab.log] == ["request"]  # it did not get past the log either
+
+
 def test_a_page_on_another_site():
     lab = Lab(CORS_ORIGINS="https://app.bank.example")
     lab.add("ali")
@@ -232,6 +304,7 @@ def test_the_list_of_routes_is_complete(lab):
     paths = lab.call("GET", "/openapi.json", token=lab.token("ali")).body["paths"]
     listed = {(m.upper(), p) for p, methods in paths.items() for m in methods}
     assert listed == {(r.method, r.path) for r in lab.service.routes}
+    assert lab.call("GET", "/openapi-json", token=lab.token("ali")).status == 404  # the dot is a dot
 
 
 # ---- and two that are older than the list
@@ -256,13 +329,31 @@ def test_what_the_log_says(lab, capsys):
     assert line.count("\n") == 1 and "\u202e" not in line
     signed = lab.sign_in("ali").body
     lab.sign_in("ali", "a wrong password")
+    lab.sign_in("typed into the wrong field", "ali")
     lab.call("GET", "/api/v1/resources?after=secret-in-the-query", token=signed["access_token"])
     log = json.dumps(lab.log)
     for secret in (
         PASSWORD,
         "a wrong password",
+        "typed into the wrong field",
         signed["access_token"],
         signed["refresh_token"],
         "secret-in-the-query",
     ):
         assert secret not in log
+
+
+def test_hiding_an_event_behind_another(monkeypatch):
+    class Slow(io.StringIO):
+        def write(self, text):
+            time.sleep(0.001)  # lets another thread in between a line and its end
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stderr", Slow())
+    many = [threading.Thread(target=app.to_stderr, args=("login_failed",)) for _ in range(20)]
+    for m in many:
+        m.start()
+    for m in many:
+        m.join()
+    lines = sys.stderr.getvalue().splitlines()
+    assert [json.loads(line)["event"] for line in lines] == ["login_failed"] * 20
