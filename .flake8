@@ -1,0 +1,4 @@
+[flake8]
+max-line-length = 120
+# black decides about spaces before a colon and where a line is broken
+extend-ignore = E203, W503

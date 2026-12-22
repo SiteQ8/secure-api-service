@@ -1,193 +1,167 @@
+<!-- logo -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="about/logo-dark.svg">
+    <img src="about/logo.svg" height="84" alt="Secure API Service">
+  </picture>
+</p>
+<!-- /logo -->
+
 # Secure API Service
 
-[![CI](https://github.com/SiteQ8/secure-api-service/workflows/CI/badge.svg)](https://github.com/SiteQ8/secure-api-service/actions)
-[![Security Scan](https://github.com/SiteQ8/secure-api-service/workflows/Security%20Scan/badge.svg)](https://github.com/SiteQ8/secure-api-service/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+A small API whose security can be read from top to bottom: signing in, tokens, roles, limits
+and a list of resources that belongs to each user. It is about 900 lines of Python that need
+nothing but Python 3.9 or newer, and each control has a test that attacks it.
 
-A secure, production-ready REST API service built with security-first principles and industry best practices.
+It is for developers who want to see how a control looks in code, and for reviewers and
+teachers who want something small to take apart. Take a control out, run the tests, and see
+which attack gets through.
 
-## Features
+## Run it
 
-- **Secure by Design**: Input validation, authentication, rate limiting, and security controls
-- **Production Ready**: Comprehensive logging, monitoring, error handling, and health checks
-- **Developer Friendly**: Clear documentation, automated testing, and easy local development setup
-- **Scalable Architecture**: Modular design supporting horizontal scaling and microservices patterns
-
-## Quick Start
-
-### Prerequisites
-
-- Python 3.9+
-- pip or pipenv
-- Docker (optional)
-
-### Installation
-
-1. Clone the repository:
 ```bash
-git clone https://github.com/username/secure-api-service.git
+git clone https://github.com/SiteQ8/secure-api-service.git
 cd secure-api-service
+
+python3 -m src.service add-user ali --admin    # asks for a password of 12 characters or more
+python3 -m src.service serve
 ```
 
-2. Create virtual environment:
+In another terminal:
+
 ```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+curl -s http://127.0.0.1:8000/api/v1/auth/login \
+     -H 'Content-Type: application/json' \
+     -d '{"username": "ali", "password": "..."}'
+
+TOKEN=...    # the access_token of the answer
+
+curl -s http://127.0.0.1:8000/api/v1/resources \
+     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"name": "First", "description": "A test"}'
+
+curl -s http://127.0.0.1:8000/api/v1/resources -H "Authorization: Bearer $TOKEN"
 ```
 
-3. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-4. Set up environment variables:
-```bash
-cp .env.example .env
-# Edit .env with your configuration
-```
-
-5. Run the service:
-```bash
-python -m src.main.python.app
-```
-
-The API will be available at `http://localhost:8000`
-
-### Docker Setup
+Or in a container, where it runs with the settings of production and asks for a key. Keep the
+key: with another one, every token that was given out ends.
 
 ```bash
 docker build -t secure-api-service .
-docker run -p 8000:8000 --env-file .env secure-api-service
+export SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+docker run --rm -it -e SECRET_KEY -v api-data:/data secure-api-service add-user ali --admin
+docker run -e SECRET_KEY -v api-data:/data -p 127.0.0.1:8000:8000 secure-api-service
 ```
 
-## API Documentation
+## The routes
 
-- **Swagger UI**: http://localhost:8000/docs
-- **ReDoc**: http://localhost:8000/redoc
-- **OpenAPI Spec**: http://localhost:8000/openapi.json
+| Route | Who may call it | What it does |
+| --- | --- | --- |
+| `GET /health` | Anybody | Whether the service answers |
+| `POST /api/v1/auth/login` | Anybody | Gives an access token for 15 minutes and a refresh token for 7 days |
+| `POST /api/v1/auth/refresh` | Anybody with a refresh token | Trades it for new ones |
+| `POST /api/v1/auth/logout` | Users | Ends the session, and its tokens with it |
+| `GET /api/v1/users/me` | Users | The user who is signed in |
+| `GET /api/v1/users` | Administrators | All users |
+| `GET`, `POST /api/v1/resources` | Users | Their own resources, 50 at a time |
+| `GET`, `DELETE /api/v1/resources/{id}` | Users | One of their own |
+| `GET /openapi.json` | Users | This list as OpenAPI, written from the routes themselves |
 
-## Authentication
+## The attacks
 
-This API uses JWT-based authentication. Include the token in the Authorization header:
+Every line is tested in `tests/security/test_attacks.py`. The numbers are those of the OWASP
+API Security Top 10 of 2023.
+
+| What an attacker does | What stops it | Where | OWASP |
+| --- | --- | --- | --- |
+| Asks for a resource of somebody else | Every query names the owner. The answer is the same as for one that does not exist | `store.py` | API1 |
+| Writes a token of their own | The first part of a token is fixed, then its signature is checked. "alg": "none" never gets that far | `tokens.py` | API2 |
+| Guesses a password | Five tries in 15 minutes for a name from one address and 50 from anywhere, counted before the password is looked at | `app.py` | API2 |
+| Finds out which names exist | The same answer for a wrong name and a wrong password, after the same work | `app.py` | API2 |
+| Uses a stolen refresh token | Each works once. The second use ends the session for both | `store.py` | API2 |
+| Slips in `"role": "admin"` | A field that is not in the list is refused, not passed over | `validation.py` | API3 |
+| Asks without end, or sends too much | A limit for each address, 16 KB for a body, 1000 resources for a user, 15 seconds for a slow caller | `limits.py`, `app.py`, `__main__.py` | API4 |
+| Calls what is for administrators | A route cannot be written without saying who may call it, and the role is read anew each time | `app.py` | API5 |
+| Provokes a fault to read it | The caller gets a number and the log gets the rest | `app.py` | API8 |
+| Calls from a page on another site | Sites are allowed by name, and a body has to be JSON | `app.py` | API8 |
+| Looks for a forgotten route | The published list is made from the routes, so none is missing | `app.py` | API9 |
+| Puts SQL into a field | Every value is a parameter | `store.py` | |
+| Writes into the log | One line of JSON for each event, everything beyond ASCII escaped, and never a password or a token | `app.py` | |
+
+API6, API7 and API10 do not come up: the service sells nothing, makes no calls of its own and
+takes no data from another API.
 
 ```bash
-curl -H "Authorization: Bearer YOUR_JWT_TOKEN" \
-     http://localhost:8000/api/v1/protected-endpoint
+pip install pytest
+python3 -m pytest tests/security -v
 ```
 
-### Getting a Token
+The tests attack a copy that lives inside the test. Send nothing like it to a service that is
+not yours and that you have no written permission to test.
+
+## Settings
+
+`.env.example` has all of them. In production the service does not start without a
+`SECRET_KEY` of 32 characters, and it takes no `*` in `CORS_ORIGINS` anywhere.
+
+## Checks
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/auth/login \
-     -H "Content-Type: application/json" \
-     -d '{"username": "your_username", "password": "your_password"}'
+pip install -r requirements-dev.txt
+./lint.sh          # what the workflows check
+./lint.sh --fix    # formats first
 ```
 
-## Example Requests
+## Limits
 
-### Health Check
-```bash
-curl http://localhost:8000/health
-```
+- It is made to be read. The server inside is the one that comes with Python, which speaks
+  neither TLS nor HTTP/2. For real traffic run `src.service.app.Service`, a plain WSGI
+  callable, under a server made for it, with TLS in front
+- The limits are kept in memory, so each process counts for itself
+- Behind a proxy every caller has the address of the proxy. The service believes no header
+  about it, so set the limit in the proxy
+- SQLite takes one writer at a time
+- A second factor, a way back in after a lost password and the rotation of the signing key are
+  not here
 
-### Get User Profile
-```bash
-curl -H "Authorization: Bearer YOUR_JWT_TOKEN" \
-     http://localhost:8000/api/v1/users/me
-```
+<!-- about -->
+## The author and the book
 
-### Create Resource
-```bash
-curl -X POST http://localhost:8000/api/v1/resources \
-     -H "Authorization: Bearer YOUR_JWT_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"name": "Sample Resource", "description": "A test resource"}'
-```
+<a href="https://cyberingulf.3li.info/"><img src="about/books-en.webp" width="360" align="right" alt="The two books standing side by side, the English textbook in front and the Arabic reference behind it"></a>
 
-## Development
+Secure API Service is by [Ali AlEnezi](https://3li.info), a senior security architect in Kuwait who leads security architecture at one of the largest financial institutions in the country and chairs cybersecurity risk committees in the financial sector in Kuwait and the Arabian Gulf.
 
-### Running Tests
-```bash
-# Unit tests
-python -m pytest tests/unit/
+Its information is used to update his textbook, [Cybersecurity in the Gulf](https://cyberingulf.3li.info/). When OWASP publishes a new list of API risks, each new one gets a test that attacks the service, and the example in the chapter on applications is taken from it. It adds:
 
-# Integration tests
-python -m pytest tests/integration/
+- The life of a token from signing in to signing out, and what happens when two people hold the same refresh token (chapter 6, Identity, Access and National Digital Identity)
+- Twenty attacks on an API written as tests: take a control out and see which attack gets through (chapter 9, Application Security and Open Banking)
+- What a service writes in its log about a request, and what it never writes, such as a password or a token (chapter 19, Security Operations, Threat Intelligence and Incident Response)
 
-# Security tests
-python -m pytest tests/security/
+<br clear="both">
 
-# All tests with coverage
-python -m pytest --cov=src tests/
-```
+<div dir="rtl">
 
-### Code Quality
-```bash
-# Linting
-flake8 src/ tests/
+## عن الأداة والكتاب
 
-# Type checking
-mypy src/
+<a href="https://gulfcyber.3li.info/"><img src="about/books-ar.webp" width="360" align="left" alt="الكتابان واقفان جنبا إلى جنب، المرجع العربي في الأمام والكتاب الإنجليزي خلفه"></a>
 
-# Security scanning
-bandit -r src/
-```
+واجهة برمجية صغيرة يقرأ المطور أمنها من أولها إلى آخرها، ففيها تسجيل الدخول والرموز والأدوار وحدود الطلبات، ومع كل ضابط اختبار يهاجمه.
 
-### Pre-commit Hooks
-```bash
-pip install pre-commit
-pre-commit install
-```
+أعدها [علي العنزي](https://3li.info)، وهو مهندس وقيادي في أمن المعلومات يقود هندسة الأمن في إحدى كبرى المؤسسات المالية في الكويت، ويرأس لجانا لمخاطر الأمن السيبراني في القطاع المالي في الكويت والخليج العربي.
 
-## Configuration
+تستخدم معلومات الأداة في تحديث كتابه [«المرجع الخليجي الشامل في الأمن السيبراني»](https://gulfcyber.3li.info/).
 
-Configuration is managed through environment variables and YAML files:
+حين تصدر OWASP قائمة جديدة لمخاطر الواجهات البرمجية يكتب لكل خطر جديد اختبار يهاجم الخدمة، ثم يؤخذ منه مثال فصل التطبيقات.
 
-- **Development**: `configs/dev.yaml`
-- **Staging**: `configs/staging.yaml` 
-- **Production**: `configs/prod.yaml`
+- حياة الرمز من تسجيل الدخول إلى الخروج، وما يحدث حين يحمل شخصان رمز التجديد نفسه (الفصل 6، الهوية والمصادقة وإدارة الصلاحيات)
+- 20 هجوما على واجهة برمجية كتب كل منها اختبارا، فيزيل الطالب أحد الضوابط ويرى أي هجوم ينجح (الفصل 9، أمن التطبيقات والتطوير الآمن)
+- ما يكتب في السجل عن كل طلب وما لا يكتب فيه أبدا، ككلمة المرور والرمز (الفصل 14، مراقبة الأمن والعمليات الأمنية)
 
-Key environment variables:
-- `DATABASE_URL`: Database connection string
-- `SECRET_KEY`: JWT signing key
-- `ENVIRONMENT`: Runtime environment (dev/staging/prod)
-- `LOG_LEVEL`: Logging level (DEBUG/INFO/WARNING/ERROR)
+<br clear="both">
 
-## Security
+</div>
+<!-- /about -->
 
-### Security Features
-- Input validation and sanitization
-- JWT authentication with refresh tokens
-- Rate limiting per IP and user
-- CORS protection
-- SQL injection prevention
-- XSS protection
-- Security headers (HSTS, CSP, etc.)
-- Dependency vulnerability scanning
-- Secret detection in commits
+## Licence
 
-### Reporting Security Issues
-
-Please see [SECURITY.md](SECURITY.md) for our security policy and how to report vulnerabilities.
-
-## Contributing
-
-We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Support
-
-- **Documentation**: [docs/](docs/)
-- **Issues**: [GitHub Issues](https://github.com/SiteQ8/secure-api-service/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/SiteQ8/secure-api-service/discussions)
-
-## Roadmap
-
-- [ ] GraphQL API support
-- [ ] WebSocket real-time features
-- [ ] Advanced monitoring and metrics
-- [ ] Multi-tenant support
-- [ ] API versioning strategy
+MIT, see [LICENSE](LICENSE).

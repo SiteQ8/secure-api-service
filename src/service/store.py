@@ -1,0 +1,162 @@
+"""The database. Every value goes in as a parameter and never as a part of the SQL, and everything
+that belongs to a user is asked for together with that user."""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import sqlite3
+import threading
+from dataclasses import dataclass
+from typing import Any, List, Optional, Tuple
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, password TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'admin')), created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, user TEXT NOT NULL REFERENCES users ON DELETE CASCADE, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    hash TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions ON DELETE CASCADE,
+    ends INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS resources (
+    number INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    owner TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
+    name TEXT NOT NULL, description TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS resources_of ON resources (owner, number);
+"""
+
+
+@dataclass(frozen=True)
+class User:
+    id: str
+    name: str
+    role: str
+    created: int
+
+
+@dataclass(frozen=True)
+class Resource:
+    id: str
+    name: str
+    description: str
+    created: int
+
+
+def _new_id() -> str:
+    return secrets.token_urlsafe(16)
+
+
+def _hash(token: str) -> str:
+    # the token is 256 random bits, so a plain hash is enough: there is nothing to guess
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class Store:
+    def __init__(self, path: str) -> None:
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.lock = threading.RLock()
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.executescript(SCHEMA)
+
+    def _rows(self, sql: str, *values: Any) -> List[Tuple[Any, ...]]:
+        with self.lock:
+            return self.db.execute(sql, values).fetchall()
+
+    def _change(self, sql: str, *values: Any) -> int:
+        with self.lock:
+            return self.db.execute(sql, values).rowcount
+
+    # ---- users
+
+    def add_user(self, name: str, password: str, role: str, now: float) -> User:
+        user = User(_new_id(), name, role, int(now))
+        self._change("INSERT INTO users VALUES (?, ?, ?, ?, ?)", user.id, name, password, role, user.created)
+        return user
+
+    def user_by_name(self, name: str) -> Optional[Tuple[User, str]]:
+        rows = self._rows("SELECT id, name, role, created, password FROM users WHERE name = ?", name)
+        return (User(*rows[0][:4]), rows[0][4]) if rows else None
+
+    def users(self) -> List[User]:
+        return [User(*r) for r in self._rows("SELECT id, name, role, created FROM users ORDER BY name")]
+
+    # ---- sessions
+
+    def open_session(self, user: str, seconds: int, now: float) -> Tuple[str, str]:
+        with self.lock:
+            session = _new_id()
+            self._change("DELETE FROM refresh_tokens WHERE ends <= ?", int(now))
+            self._change("DELETE FROM sessions WHERE id NOT IN (SELECT session FROM refresh_tokens)")
+            self._change("INSERT INTO sessions VALUES (?, ?, ?)", session, user, int(now))
+            return session, self._add_token(session, seconds, now)
+
+    def _add_token(self, session: str, seconds: int, now: float) -> str:
+        token = secrets.token_urlsafe(32)
+        self._change("INSERT INTO refresh_tokens VALUES (?, ?, ?, 0)", _hash(token), session, int(now) + seconds)
+        return token
+
+    def user_of_session(self, session: str, user: str) -> Optional[User]:
+        rows = self._rows(
+            "SELECT u.id, u.name, u.role, u.created FROM sessions s JOIN users u ON u.id = s.user"
+            " WHERE s.id = ? AND u.id = ?",
+            session,
+            user,
+        )
+        return User(*rows[0]) if rows else None
+
+    def renew(self, token: str, seconds: int, now: float) -> Tuple[str, str, str]:
+        """Trade a refresh token for the next one. Gives "ok" with the session and the new
+        token, "reused" with the session that was closed for it, or "unknown"."""
+        with self.lock:
+            rows = self._rows("SELECT session, ends, used FROM refresh_tokens WHERE hash = ?", _hash(token))
+            if not rows or rows[0][1] <= now:
+                return "unknown", "", ""
+            session, _, used = rows[0]
+            if used:
+                # Somebody has a copy. It is not known who came first, so both have to sign in again.
+                self.close_session(session)
+                return "reused", session, ""
+            self._change("UPDATE refresh_tokens SET used = 1 WHERE hash = ?", _hash(token))
+            return "ok", session, self._add_token(session, seconds, now)
+
+    def owner_of_session(self, session: str) -> str:
+        return str(self._rows("SELECT user FROM sessions WHERE id = ?", session)[0][0])
+
+    def close_session(self, session: str) -> None:
+        self._change("DELETE FROM sessions WHERE id = ?", session)
+
+    # ---- resources, always together with their owner
+
+    def add_resource(self, owner: str, name: str, description: str, most: int, now: float) -> Optional[Resource]:
+        with self.lock:
+            if self._rows("SELECT count(*) FROM resources WHERE owner = ?", owner)[0][0] >= most:
+                return None
+            made = Resource(_new_id(), name, description, int(now))
+            self._change(
+                "INSERT INTO resources (id, owner, name, description, created) VALUES (?, ?, ?, ?, ?)",
+                made.id,
+                owner,
+                name,
+                description,
+                made.created,
+            )
+            return made
+
+    def resources(self, owner: str, after: str, count: int) -> List[Resource]:
+        rows = self._rows(
+            "SELECT id, name, description, created FROM resources WHERE owner = ? AND number >"
+            " coalesce((SELECT number FROM resources WHERE id = ? AND owner = ?), 0) ORDER BY number LIMIT ?",
+            owner,
+            after,
+            owner,
+            count,
+        )
+        return [Resource(*r) for r in rows]
+
+    def resource(self, owner: str, id: str) -> Optional[Resource]:
+        rows = self._rows("SELECT id, name, description, created FROM resources WHERE id = ? AND owner = ?", id, owner)
+        return Resource(*rows[0]) if rows else None
+
+    def delete_resource(self, owner: str, id: str) -> bool:
+        return self._change("DELETE FROM resources WHERE id = ? AND owner = ?", id, owner) == 1

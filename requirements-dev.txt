@@ -1,0 +1,8 @@
+# What lint.sh and the workflows call. The service itself needs none of it.
+bandit
+black
+flake8
+isort
+mypy
+pytest
+pytest-cov
