@@ -26,10 +26,10 @@ jobs:
     - name: Run TruffleHog
       uses: trufflesecurity/trufflehog@v3.99.2
       with:
-        path: ./
-        base: main
-        head: HEAD
-        extra_args: --debug --only-verified
+        # the whole branch, not only what one push added
+        base: ""
+        head: ${{ github.ref_name }}
+        extra_args: --only-verified
 
   dependency-scan:
     name: Dependency Vulnerability Scan
@@ -43,22 +43,11 @@ jobs:
       with:
         python-version: '3.11'
 
-    - name: Install dependencies
+    - name: Look up the packages in the advisory database
+      # the service itself needs none, these are the ones the checks install
       run: |
-        python -m pip install --upgrade pip
-        pip install safety bandit[toml]
-
-    - name: Run Safety check
-      run: |
-        safety check --json --output safety-report.json || true
-        safety check
-
-    - name: Upload Safety report
-      uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: safety-report
-        path: safety-report.json
+        python -m pip install --upgrade pip pip-audit
+        pip-audit -r requirements.txt -r requirements-dev.txt
 
   static-analysis:
     name: Static Code Analysis
