@@ -1,4 +1,4 @@
-# Secure API Service
+# <img src="about/mark.svg" width="36" height="36" alt="" align="center"> Secure API Service
 
 <!-- film -->
 ![Ten seconds of Secure API Service: the check for administrators is read, cut out of the code, and the attacks run again, so that a user gets 200 where the answer has to be 403](about/flow.gif)
