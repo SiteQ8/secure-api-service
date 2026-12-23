@@ -26,7 +26,7 @@ LONGEST_BODY = 16 * 1024
 MOST_RESOURCES = 1000
 # However often a session is renewed, its user signs in again after this. Without an end, whoever
 # holds a stolen token that its owner has forgotten would keep it for good. Thirty days is the most
-# that NIST SP 800-63B-4 recommends for AAL1, its level for a sign in with one factor.
+# that NIST SP 800-63B-4 recommends for AAL1, its level for a sign-in with one factor.
 LONGEST_SESSION = 30 * 86400
 
 OPEN, USER, ADMIN = "open", "user", "admin"

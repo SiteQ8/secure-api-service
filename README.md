@@ -1,17 +1,16 @@
-<!-- logo -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="about/logo-dark.svg">
-    <img src="about/logo.svg" height="84" alt="Secure API Service">
-  </picture>
-</p>
-<!-- /logo -->
-
 # Secure API Service
 
-A small API whose security can be read from top to bottom: signing in, tokens, roles, limits
-and a list of resources that belongs to each user. It is about 1000 lines of Python that need
-nothing but Python 3.9 or newer, and each control has a test that attacks it.
+<!-- film -->
+![Ten seconds of Secure API Service: the check for administrators is read, cut out of the code, and the attacks run again, so that a user gets 200 where the answer has to be 403](about/flow.gif)
+
+A small API to learn from: where each control goes and the attack it stops.
+
+**[How it works](https://github.3li.info/secure-api-service/)** | [بالعربية](#بالعربية)
+<!-- /film -->
+
+Its security can be read from top to bottom: signing in, tokens, roles, limits and a list of
+resources that belongs to each user. It is about 1000 lines of Python that need nothing but
+Python 3.9 or newer, and each control has a test that attacks it.
 
 It is for developers who want to see how a control looks in code, and for reviewers and
 teachers who want something small to take apart. Take a control out, run the tests, and see
@@ -86,7 +85,7 @@ API Security Top 10 of 2023.
 | Calls from a page on another site | Sites are allowed by name, and a body has to be JSON | `app.py` | API8 |
 | Looks for a forgotten route | The published list is made from the routes, so none is missing | `app.py` | API9 |
 | Puts SQL into a field | Every value is a parameter | `store.py` | |
-| Writes into the log | One line of JSON for each event, everything beyond ASCII escaped, and never a password or a token. A failed sign in says which user it was for and not what was typed as the name, which may be a password | `app.py` | |
+| Writes into the log | One line of JSON for each event, everything beyond ASCII escaped, and never a password or a token. A failed sign-in says which user it was for and not what was typed as the name, which may be a password | `app.py` | |
 
 API6, API7 and API10 do not come up: the service sells nothing, makes no calls of its own and
 takes no data from another API.
@@ -116,50 +115,44 @@ pip install -r requirements-dev.txt
 
 - It is made to be read. The server inside is the one that comes with Python, which speaks
   neither TLS nor HTTP/2. For real traffic run `src.service.app.Service`, a plain WSGI
-  callable, under a server made for it, with TLS in front
-- The limits are kept in memory, so each process counts for itself
+  callable, under a server made for it, with TLS in front.
+- The limits are kept in memory, so each process counts for itself.
 - Behind a proxy every caller has the address of the proxy, and then five wrong guesses close a
   name to everybody. The service believes no header about it, so the server it runs under has
-  to put the address of the caller into `REMOTE_ADDR`
+  to put the address of the caller into `REMOTE_ADDR`.
 - Whoever guesses from ten addresses or more keeps the owner of a name out too, for as long as
-  the guessing goes on
-- One password tried on many names from one address meets only the general limit
-- SQLite takes one writer at a time
+  the guessing goes on.
+- One password tried on many names from one address meets only the general limit.
+- SQLite takes one writer at a time.
 - A second factor, a way back in after a lost password, a check of new passwords against leaked
-  ones and the rotation of the signing key are not here
+  ones and the rotation of the signing key are not here.
 
 <!-- about -->
-## The author and the book
+## In my textbook
 
-<a href="https://cyberingulf.3li.info/"><img src="about/books-en.webp" width="360" align="right" alt="The two books standing side by side, the English textbook in front and the Arabic reference behind it"></a>
+<a href="https://cyberingulf.3li.info/"><img src="about/books-en.webp" width="280" align="right" alt="The two books standing side by side, the English textbook in front and the Arabic reference behind it"></a>
 
-Secure API Service is by [Ali AlEnezi](https://3li.info), a senior security architect in Kuwait who leads security architecture at one of the largest financial institutions in the country and chairs cybersecurity risk committees in the financial sector in Kuwait and the Arabian Gulf.
+Chapter 6 of my textbook, [Cybersecurity in the Gulf](https://cyberingulf.3li.info/), follows the life of a token and what happens when two people hold the same one. Chapter 9 takes the 25 attacks, and Chapter 19 what a log says about a request and what it never says.
 
-Its information is used to update his textbook, [Cybersecurity in the Gulf](https://cyberingulf.3li.info/). A new risk on the OWASP list for APIs gets a test here if the service is open to it, and the test becomes an example in the chapter on applications. It adds:
-
-- The life of a token from signing in to signing out, and what happens when two people hold the same refresh token (chapter 6, Identity, Access and National Digital Identity)
-- Twenty-five attacks on an API written as tests: take a control out and see which attack gets through (chapter 9, Application Security and Open Banking)
-- What a service writes in its log about a request, and what it never writes, such as a password or a token (chapter 19, Security Operations, Threat Intelligence and Incident Response)
+Secure API Service is the work of [Ali AlEnezi](https://3li.info), a senior security architect in Kuwait. [My other tools](https://github.3li.info/)
 
 <br clear="both">
 
 <div dir="rtl">
 
-## عن الأداة والكتاب
+## بالعربية
 
-<a href="https://gulfcyber.3li.info/"><img src="about/books-ar.webp" width="360" align="left" alt="الكتابان واقفان جنبا إلى جنب، المرجع العربي في الأمام والكتاب الإنجليزي خلفه"></a>
+<!-- film-ar -->
+واجهة برمجية صغيرة تتعلم منها أين يوضع كل ضابط وأي هجوم يوقفه.
 
-واجهة برمجة صغيرة يقرأ المطور أمنها من أوله إلى آخره: تسجيل الدخول والرموز والأدوار وحدود الطلبات، ومع كل ضابط اختبار يهاجمه.
+**[شرحها](https://github.3li.info/secure-api-service/ar/)**
+<!-- /film-ar -->
 
-الأداة من إعداد [علي العنزي](https://3li.info)، وهو مهندس وقيادي في أمن المعلومات يقود هندسة الأمن في إحدى كبرى المؤسسات المالية في الكويت، ويرأس لجانا لمخاطر الأمن السيبراني في القطاع المالي في الكويت والخليج العربي.
+<a href="https://gulfcyber.3li.info/"><img src="about/books-ar.webp" width="280" align="left" alt="الكتابان واقفان جنبا إلى جنب، المرجع العربي في الأمام والكتاب الإنجليزي خلفه"></a>
 
-تستخدم معلومات الأداة في تحديث كتابه [«المرجع الخليجي الشامل في الأمن السيبراني»](https://gulfcyber.3li.info/).
+في الفصل السادس من كتابي [«المرجع الخليجي الشامل في الأمن السيبراني»](https://gulfcyber.3li.info/) حياة الرمز وما يحدث حين يحمله شخصان، وفي الفصل التاسع الهجمات الخمسة والعشرون، وفي الفصل الرابع عشر ما يكتب في السجل عن كل طلب وما لا يكتب فيه أبدا.
 
-يكتب لكل خطر جديد في قائمة OWASP لواجهات البرمجة اختبار يهاجم الخدمة إن كان مما يمسها، ثم يصير الاختبار مثالا في فصل التطبيقات.
-
-- حياة الرمز من تسجيل الدخول إلى الخروج، وما يحدث حين يحمل شخصان رمز التجديد نفسه (الفصل 6، الهوية والمصادقة وإدارة الصلاحيات)
-- 25 هجوما على واجهة برمجة كتب كل منها في صورة اختبار، فيزيل الطالب أحد الضوابط ويرى أي هجوم ينجح (الفصل 9، أمن التطبيقات والتطوير الآمن)
-- ما يكتب في السجل عن كل طلب وما لا يكتب فيه أبدا، ككلمة المرور والرمز (الفصل 14، مراقبة الأمن والعمليات الأمنية)
+&rlm;Secure API Service من عمل [علي العنزي](https://3li.info)، وهو مهندس وقيادي في أمن المعلومات في الكويت، و[هذه بقية أدواتي](https://github.3li.info/ar/).
 
 <br clear="both">
 
